@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 读取并校验 Anthropic 官方 apt 仓库，输出最新版本信息。
 #
-# 校验链：固定指纹的签名密钥 → InRelease 的 GPG 签名（及 Valid-Until）
+# 校验链：固定指纹的签名密钥 → InRelease（缺失时用 Release + Release.gpg）的 GPG 签名（及 Valid-Until）
 #         → 各架构 Packages 索引的 SHA256 → 其中列出的 .deb SHA256
 #
 # 用法：check-upstream.sh [--arch amd64|arm64]...   （默认两个架构都查）
@@ -45,8 +45,7 @@ vgt() { # vgt a b → a > b ?
 
 # ---------------------------------------------------------------- 签名校验
 msg "获取 Anthropic apt 仓库索引（${arches[*]}）"
-fetch "$KEY_URL" "$work/key.asc"                           || die "下载签名密钥失败: $KEY_URL"
-fetch "$REPO_URL/dists/stable/InRelease" "$work/InRelease" || die "下载 InRelease 失败"
+fetch "$KEY_URL" "$work/key.asc" || die "下载签名密钥失败: $KEY_URL"
 
 gnupg_home="$work/gnupg"
 mkdir -m 700 "$gnupg_home"
@@ -58,12 +57,23 @@ mapfile -t pub_fprs < <(gpg --homedir "$gnupg_home" --batch --show-keys --with-c
   || die "签名密钥指纹不符（期望 $KEY_FPR，得到 ${pub_fprs[*]:-无}）"
 gpg --homedir "$gnupg_home" --batch --dearmor <"$work/key.asc" >"$work/key.gpg"
 
-# gpgv 校验 InRelease，并取出签名覆盖的正文（之后只信任这部分）
-status=$(gpgv --homedir "$gnupg_home" --keyring "$work/key.gpg" --status-fd 1 \
-              --output "$work/Release" "$work/InRelease" 2>/dev/null) \
-  || die "InRelease 签名校验失败"
+# 优先用 InRelease（内联签名）；上游没有时回退到 Release + Release.gpg（分离签名）。
+# 两条路都只把签名覆盖的内容写进 $work/Release，之后只信任这份。
+gpgv_k() { gpgv --homedir "$gnupg_home" --keyring "$work/key.gpg" --status-fd 1 "$@" 2>/dev/null; }
+dists="$REPO_URL/dists/stable"
+if fetch "$dists/InRelease" "$work/InRelease" 2>"$work/curl.err"; then
+  sig_src=InRelease
+  status=$(gpgv_k --output "$work/Release" "$work/InRelease") || die "InRelease 签名校验失败"
+else
+  warn "无法获取 InRelease（$(tail -n1 "$work/curl.err")），改用 Release + Release.gpg"
+  sig_src=Release.gpg
+  fetch "$dists/Release"     "$work/Release.unverified" || die "下载 Release 失败"
+  fetch "$dists/Release.gpg" "$work/Release.gpg"        || die "下载 Release.gpg 失败"
+  status=$(gpgv_k "$work/Release.gpg" "$work/Release.unverified") || die "Release.gpg 签名校验失败"
+  mv "$work/Release.unverified" "$work/Release"
+fi
 grep -Eq "^\[GNUPG:\] VALIDSIG .* $KEY_FPR\$" <<<"$status" \
-  || die "InRelease 不是由 $KEY_FPR 签名的"
+  || die "$sig_src 不是由 $KEY_FPR 签名的"
 
 valid_until=$(awk -F': ' '$1=="Valid-Until"{print $2; exit}' "$work/Release")
 if [[ -n $valid_until ]]; then
@@ -79,7 +89,7 @@ for a in "${arches[@]}"; do
   want=$(awk -v f="main/binary-$a/Packages" '
     /^[^ ]/ { insec = ($0 == "SHA256:"); next }
     insec && $3 == f { print $1; exit }' "$work/Release")
-  is_sha256 "$want" || die "InRelease 中找不到 $a Packages 的 SHA256"
+  is_sha256 "$want" || die "Release 中找不到 $a Packages 的 SHA256"
   [[ $(sha256_of "$work/Packages-$a") == "$want" ]] || die "$a Packages 索引哈希不符"
 
   best_v='' best_f='' best_s='' best_z=''

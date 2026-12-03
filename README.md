@@ -17,6 +17,7 @@ keepalive (in parallel: keeps the daily schedule from being auto-disabled)
 
 1. **check**: `scripts/check-upstream.sh` reads Anthropic's official apt repository and verifies the whole chain of trust:
    the signing key pinned to fingerprint `31DDDE24…CACE` → the GPG signature and `Valid-Until` date of `InRelease`
+   (or `Release` + `Release.gpg` when the repository has no `InRelease`)
    → the SHA256 of the `Packages` index → the SHA256 of each `.deb`.
    `scripts/release.sh status` then checks whether release `v<version>` is complete.
    A build only starts if the release does not exist yet or is missing any expected file.
