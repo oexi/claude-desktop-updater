@@ -28,7 +28,7 @@ keepalive (in parallel: keeps the daily schedule from being auto-disabled)
 
 Triggers:
 
-- **Scheduled**: once a day at 01:17 UTC (schedules only run on the default branch).
+- **Scheduled**: once a day at 08:00 Singapore time (00:00 UTC; schedules only run on the default branch, and GitHub may start them late under load).
 - **Manual**: Actions → *Claude Desktop Release* → *Run workflow*. Tick `force` to rebuild a release that is already complete.
 
 ## Packaging details
