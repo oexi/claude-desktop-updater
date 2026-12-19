@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 读取并校验 Anthropic 官方 apt 仓库，输出最新版本信息。
 #
-# 校验链：固定指纹的签名密钥 → InRelease（缺失时用 Release + Release.gpg）的 GPG 签名（及 Valid-Until）
+# 校验链：固定指纹的签名密钥 → InRelease（缺失或验签失败时用 Release + Release.gpg）的 GPG 签名（及 Valid-Until）
 #         → 各架构 Packages 索引的 SHA256 → 其中列出的 .deb SHA256
 #
 # 用法：check-upstream.sh [--arch amd64|arm64]...   （默认两个架构都查）
@@ -57,23 +57,30 @@ mapfile -t pub_fprs < <(gpg --homedir "$gnupg_home" --batch --show-keys --with-c
   || die "签名密钥指纹不符（期望 $KEY_FPR，得到 ${pub_fprs[*]:-无}）"
 gpg --homedir "$gnupg_home" --batch --dearmor <"$work/key.asc" >"$work/key.gpg"
 
-# 优先用 InRelease（内联签名）；上游没有时回退到 Release + Release.gpg（分离签名）。
+# 优先用 InRelease（内联签名）；拿不到或验签不过时回退到 Release + Release.gpg（分离签名）。
+# 两者都由同一把固定指纹的密钥签名，回退不降低安全性。上游曾发布过签名类型错误、
+# 永远验不过的 InRelease（同时附带的 Release.gpg 正常）。
 # 两条路都只把签名覆盖的内容写进 $work/Release，之后只信任这份。
-gpgv_k() { gpgv --homedir "$gnupg_home" --keyring "$work/key.gpg" --status-fd 1 "$@" 2>/dev/null; }
+signed_by_key() { # signed_by_key gpgv参数...：签名有效且来自 $KEY_FPR
+  local status
+  status=$(gpgv --homedir "$gnupg_home" --keyring "$work/key.gpg" --status-fd 1 "$@" 2>/dev/null) || return 1
+  grep -Eq "^\[GNUPG:\] VALIDSIG .* $KEY_FPR\$" <<<"$status"
+}
 dists="$REPO_URL/dists/stable"
-if fetch "$dists/InRelease" "$work/InRelease" 2>"$work/curl.err"; then
-  sig_src=InRelease
-  status=$(gpgv_k --output "$work/Release" "$work/InRelease") || die "InRelease 签名校验失败"
-else
+if ! fetch "$dists/InRelease" "$work/InRelease" 2>"$work/curl.err"; then
   warn "无法获取 InRelease（$(tail -n1 "$work/curl.err")），改用 Release + Release.gpg"
-  sig_src=Release.gpg
+elif signed_by_key --output "$work/InRelease.verified" "$work/InRelease"; then
+  mv "$work/InRelease.verified" "$work/Release"
+else
+  warn "InRelease 签名校验失败，改用 Release + Release.gpg"
+fi
+if [[ ! -f $work/Release ]]; then
   fetch "$dists/Release"     "$work/Release.unverified" || die "下载 Release 失败"
   fetch "$dists/Release.gpg" "$work/Release.gpg"        || die "下载 Release.gpg 失败"
-  status=$(gpgv_k "$work/Release.gpg" "$work/Release.unverified") || die "Release.gpg 签名校验失败"
+  signed_by_key "$work/Release.gpg" "$work/Release.unverified" \
+    || die "Release.gpg 签名校验失败（或不是由 $KEY_FPR 签名的）"
   mv "$work/Release.unverified" "$work/Release"
 fi
-grep -Eq "^\[GNUPG:\] VALIDSIG .* $KEY_FPR\$" <<<"$status" \
-  || die "$sig_src 不是由 $KEY_FPR 签名的"
 
 valid_until=$(awk -F': ' '$1=="Valid-Until"{print $2; exit}' "$work/Release")
 if [[ -n $valid_until ]]; then
